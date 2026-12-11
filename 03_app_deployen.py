@@ -97,33 +97,24 @@ for stmt in [f"REVOKE SELECT ON TABLE {CATALOG}.{SCHEMA}.dokumente_parsed FROM `
 
 # COMMAND ----------
 
-# Quellcode aus dem Repo-Ordner app/ deployen. Damit der Git-Ordner unverändert bleibt, wird app/ in einen
-# Deploy-Ordner im eigenen Home kopiert und dort in app.yaml die Tabelle für Catalog/Schema eingesetzt.
-import shutil
+# Quellcode aus dem Repo-Ordner app/ deployen. Damit der Git-Ordner unverändert bleibt, wird app/ per Workspace-API
+# in einen Deploy-Ordner im eigenen Home hochgeladen und dort in app.yaml die Tabelle für Catalog/Schema eingesetzt.
+# (Workspace-API statt Dateisystem-Kopie: die Apps-API sieht die Dateien dann sofort vollständig.)
+from databricks.sdk.service.workspace import ImportFormat
 
 repo_app = os.path.join(os.getcwd(), "app")  # das Arbeitsverzeichnis ist der Ordner dieses Notebooks
 source = f"/Workspace/Users/{w.current_user.me().user_name}/.app_deployments/{APP_NAME}"
-shutil.rmtree(source, ignore_errors=True)
-shutil.copytree(repo_app, source)
-yaml_path = os.path.join(source, "app.yaml")
-with open(yaml_path) as f:
-    yaml = f.read().replace("workspace.versicherung.dokumente_parsed", f"{CATALOG}.{SCHEMA}.dokumente_parsed")
-with open(yaml_path, "w") as f:
-    f.write(yaml)
+w.workspace.mkdirs(source)
+for datei in sorted(os.listdir(repo_app)):
+    if not os.path.isfile(os.path.join(repo_app, datei)):
+        continue
+    with open(os.path.join(repo_app, datei), "rb") as f:
+        inhalt = f.read()
+    if datei == "app.yaml":
+        inhalt = inhalt.replace(b"workspace.versicherung.dokumente_parsed", f"{CATALOG}.{SCHEMA}.dokumente_parsed".encode())
+    w.workspace.upload(f"{source}/{datei}", inhalt, format=ImportFormat.AUTO, overwrite=True)
 print(f"Deploye {source} (PARSED_TABLE = {CATALOG}.{SCHEMA}.dokumente_parsed) ...")
-import time
-from databricks.sdk.errors import InvalidParameterValue
-
-# Frisch kopierte Dateien sieht die Apps-API erst nach kurzer Verzögerung: bei "Path does not exist" erneut versuchen
-for versuch in range(12):
-    try:
-        deployment = w.apps.deploy_and_wait(app_name=APP_NAME, app_deployment=AppDeployment(source_code_path=source))
-        break
-    except InvalidParameterValue as e:
-        if "does not exist" not in str(e) or versuch == 11:
-            raise
-        print("Quellordner noch nicht sichtbar, neuer Versuch in 10 s ...")
-        time.sleep(10)
+deployment = w.apps.deploy_and_wait(app_name=APP_NAME, app_deployment=AppDeployment(source_code_path=source))
 print(f"Deployment: {deployment.status.state.value} – {deployment.status.message}")
 
 app = w.apps.get(APP_NAME)
