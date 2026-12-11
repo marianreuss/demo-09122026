@@ -41,7 +41,7 @@ Catalog und Schema lassen sich oben im Notebook über die Widgets ändern (Defau
 | `00_setup` | Führt die drei folgenden Notebooks nacheinander aus |
 | `01_beispieldaten` | Erzeugt die Beispieldaten (fester Seed, bei jedem Lauf identisch) |
 | `02_dokumente_ai_search` | Volume → `ai_parse_document` → `ai_prep_search` → AI-Search-Index → Abfragen (Python SDK und SQL `vector_search()`) |
-| `03_app_deployen` | Legt die App mit ihren Ressourcen an, vergibt die Leserechte und deployt den Code aus `app/` |
+| `03_app_deployen` | Legt die App mit ihren Ressourcen und den User-Authorization-Scopes `sql` + `files` an und deployt den Code aus `app/` |
 
 Nach dem Setup kann man jedes Notebook einzeln öffnen und Zelle für Zelle durchgehen. Alle Notebooks lassen sich erneut ausführen.
 
@@ -50,6 +50,7 @@ Nach dem Setup kann man jedes Notebook einzeln öffnen und Zelle für Zelle durc
 Eine kleine REST-API in Python/[FastAPI](https://fastapi.tiangolo.com/) (`app/app.py`, ~100 Zeilen), die als
 [Databricks App](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/) läuft. Sie liefert zu jedem Dokument
 das Ergebnis von `ai_parse_document` als JSON und auf Wunsch das Original-PDF.
+Sie nutzt **On-Behalf-Of-User-Authentifizierung**: Jede Abfrage läuft mit den Rechten des aufrufenden Nutzers.
 
 ### So funktioniert sie
 
@@ -61,7 +62,7 @@ flowchart LR
     end
 
     subgraph WS["Databricks Workspace"]
-        P["Databricks Apps<br/>Authentifizierung"]
+        P["Databricks Apps<br/>Login + Token-Weitergabe"]
         subgraph APP["App ki-data-hub-dokumente-api"]
             F["FastAPI<br/>app/app.py"]
         end
@@ -79,20 +80,25 @@ flowchart LR
 
     B --> P
     C --> P
-    P -->|"nur angemeldete Nutzer"| F
-    F -->|"SQL: Liste + JSON<br/>(Statement Execution API)"| WH
-    WH --> T
-    F -->|"PDF lesen<br/>(Files API)"| V
+    P -->|"Anfrage + Nutzer-Token<br/>X-Forwarded-Access-Token"| F
+    F -->|"SQL als Nutzer: Liste + JSON<br/>(Statement Execution API)"| WH
+    WH -->|"UC-Rechte des Nutzers"| T
+    F -->|"PDF lesen als Nutzer<br/>(Files API)"| V
     N2 -.->|"PDFs kopieren"| V
     N2 -.->|"parsen"| T
-    N3 -.->|"anlegen + deployen,<br/>Rechte vergeben"| APP
+    N3 -.->|"anlegen, Scopes sql + files,<br/>deployen"| APP
 ```
 
 - **Anmeldung:** Databricks Apps lässt nur angemeldete Nutzer des Workspace durch, im Browser per Login,
   aus Programmen per Databricks-OAuth-Token. Die App selbst enthält keinen Login-Code.
-- **Zugriff auf Daten:** Die App arbeitet mit ihrem eigenen **Service Principal**. `03_app_deployen` gibt ihm genau zwei
-  App-Ressourcen (SQL Warehouse mit `CAN USE`, Volume `dokumente` mit `READ VOLUME`) und per `GRANT` Leserechte auf die Tabelle `dokumente_parsed`.
-  Über `app.yaml` kommen Warehouse-ID und Volume als Umgebungsvariablen herein; daraus leitet die App Catalog und Schema ab.
+- **On-Behalf-Of-User:** Databricks Apps reicht das Token des Nutzers im Header `X-Forwarded-Access-Token` an die App weiter
+  ([User Authorization](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/auth#user-authorization)).
+  Die App baut daraus pro Anfrage einen `WorkspaceClient`, SQL-Abfragen und PDF-Download laufen also **als dieser Nutzer**:
+  Unity-Catalog-Rechte, Row Filter und Column Masks greifen, und im Query History / Audit Log steht der Nutzer, nicht die App.
+  Das Token ist auf die Scopes `sql` und `files` beschränkt, die `03_app_deployen` für die App setzt.
+  Beim ersten Öffnen im Browser fragt Databricks einmalig nach der Zustimmung.
+- **Ressourcen:** Warehouse-ID und Volume kommen über `app.yaml` als Umgebungsvariablen herein; daraus leitet die App Catalog und Schema ab.
+  Der Service Principal der App liest selbst keine Daten.
 - **Kein eigener Speicher:** Die App hält keine Daten vor, jede Anfrage liest den aktuellen Stand aus Unity Catalog.
   Neue PDFs im Volume erscheinen nach einem erneuten Lauf von `02_dokumente_ai_search`.
 - **Adressierung:** `ordnungsbegriff` ist der Dokumenttyp als URL-tauglicher Slug (`Konzerngeschäftsbericht` → `konzerngeschaeftsbericht`),
@@ -110,8 +116,9 @@ sequenceDiagram
     participant V as Volume dokumente
 
     C->>P: GET /api/{ordnungsbegriff}/{docid}<br/>Authorization: Bearer TOKEN
-    P->>P: Token prüfen
-    P->>F: Anfrage weiterleiten
+    P->>P: Nutzer prüfen, Token auf Scopes sql + files einschränken
+    P->>F: Anfrage + X-Forwarded-Access-Token
+    Note over F,V: alle weiteren Aufrufe mit dem Nutzer-Token
     F->>W: SELECT dokument_name, dokument_typ, ... FROM dokumente_parsed
     W-->>F: Dokumentliste
     F->>F: ordnungsbegriff + docid suchen (sonst 404)
@@ -222,10 +229,23 @@ Gleiche Parameter wie oben. Antwort: die PDF-Datei aus dem Volume, `Content-Type
 |---|---|
 | `200` | Erfolg |
 | `401` | Kein, ungültiges oder abgelaufenes Token (im Browser leitet Databricks stattdessen auf den Login um) |
+| `403` | Dem Nutzer fehlen Rechte (Warehouse, Tabelle oder Volume), Meldung aus Unity Catalog in `detail` |
 | `404` | Kombination aus `ordnungsbegriff` und `docid` gibt es nicht, z. B. `{"detail": "Kein Dokument 'bar' unter Ordnungsbegriff 'foo'"}` |
 | `502` | SQL-Abfrage fehlgeschlagen (z. B. Tabelle fehlt, Warehouse nicht erreichbar) |
 
 ### Anmeldung und Aufruf
+
+Wer die App aufruft, braucht selbst Zugriff auf die Daten (die App greift ja in seinem Namen zu):
+
+| Objekt | Recht |
+|---|---|
+| App | `CAN USE` |
+| SQL Warehouse | `CAN USE` |
+| Catalog / Schema | `USE CATALOG` / `USE SCHEMA` |
+| Tabelle `dokumente_parsed` | `SELECT` |
+| Volume `dokumente` | `READ VOLUME` |
+
+In der Free Edition seid ihr der einzige Nutzer und habt alle Rechte.
 
 **Im Browser:** App-URL öffnen (Link am Ende von `00_setup`, oder **Compute** → **Apps**). Sie leitet auf die Swagger UI weiter,
 dort lässt sich jede Route mit **Try it out** ausprobieren.
@@ -243,8 +263,9 @@ curl -H "Authorization: Bearer $TOKEN" "$APP/api/kfz-verbraucherinformation/verb
 curl -H "Authorization: Bearer $TOKEN" -o vi.pdf "$APP/api/kfz-verbraucherinformation/verbraucherinformation-rvd/document_rendered"
 ```
 
-Für Maschine-zu-Maschine-Aufrufe geht statt des Nutzer-Tokens auch ein Token eines Service Principals
-([OAuth M2M](https://docs.databricks.com/aws/en/dev-tools/auth/oauth-m2m)); der Service Principal braucht dann `CAN USE` auf der App.
+Tokens aus `databricks auth login` haben den Scope `all-apis` und decken damit die Scopes der App ab. Für Maschine-zu-Maschine-Aufrufe
+geht auch ein Token eines Service Principals ([OAuth M2M](https://docs.databricks.com/aws/en/dev-tools/auth/oauth-m2m)):
+Die App greift dann mit dessen Rechten zu, der Service Principal braucht also `CAN USE` auf der App und die Rechte aus der Tabelle oben.
 
 ## Hinweise zur Free Edition
 

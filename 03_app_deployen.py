@@ -11,8 +11,13 @@
 # MAGIC | `GET /api/<ordnungsbegriff>/<docid>/document_rendered` | Original-PDF aus dem Volume |
 # MAGIC | `GET /api/docs` | Swagger UI zum Ausprobieren |
 # MAGIC
-# MAGIC Die App bekommt zwei Ressourcen: das SQL Warehouse (`CAN_USE`) und das Volume mit den PDFs (`READ VOLUME`).
-# MAGIC Lesezugriff auf die Tabelle `dokumente_parsed` erhält ihr Service Principal per `GRANT`.
+# MAGIC **Authentifizierung: On-Behalf-Of-User.** Die App greift mit dem Token des aufrufenden Nutzers auf Daten zu
+# MAGIC (User Authorization mit den Scopes `sql` und `files`). Jeder Nutzer sieht also nur, was er laut Unity Catalog sehen darf,
+# MAGIC inkl. Row Filter und Column Masks. Wer die App aufruft, braucht deshalb selbst:
+# MAGIC `CAN USE` auf dem SQL Warehouse, `USE CATALOG` / `USE SCHEMA`, `SELECT` auf `dokumente_parsed` und `READ VOLUME` auf `dokumente`.
+# MAGIC Beim ersten Öffnen im Browser fragt Databricks einmalig nach der Zustimmung zu den Scopes.
+# MAGIC
+# MAGIC Die beiden App-Ressourcen (SQL Warehouse, Volume) legen nur fest, *welche* Objekte die App nutzt.
 # MAGIC Voraussetzung: `02_dokumente_ai_search` ist gelaufen.
 
 # COMMAND ----------
@@ -68,14 +73,15 @@ resources = [
     ),
 ]
 app_def = App(name=APP_NAME, description="KI Data Hub Demo: REST-API /api/<ordnungsbegriff>/<docid>[/document_rendered]",
-              resources=resources)
+              resources=resources,
+              user_api_scopes=["sql", "files"])  # On-Behalf-Of-User: SQL Warehouse + Files API mit dem Nutzer-Token
 
 # COMMAND ----------
 
 # App anlegen (startet die App-Compute, dauert 2–4 Minuten) oder Ressourcen aktualisieren
 try:
     w.apps.get(APP_NAME)
-    print(f"App '{APP_NAME}' vorhanden, aktualisiere Ressourcen ...")
+    print(f"App '{APP_NAME}' vorhanden, aktualisiere Ressourcen und Scopes ...")
     w.apps.update(name=APP_NAME, app=app_def)
 except NotFound:
     print(f"Lege App '{APP_NAME}' an ...")
@@ -87,15 +93,14 @@ if app.compute_status and app.compute_status.state and app.compute_status.state.
     w.apps.start_and_wait(APP_NAME)
     app = w.apps.get(APP_NAME)
 
-# Service Principal der App darf die geparsten Dokumente lesen
-sp = app.service_principal_client_id
-for stmt in [
-    f"GRANT USE CATALOG ON CATALOG {CATALOG} TO `{sp}`",
-    f"GRANT USE SCHEMA ON SCHEMA {CATALOG}.{SCHEMA} TO `{sp}`",
-    f"GRANT SELECT ON TABLE {CATALOG}.{SCHEMA}.dokumente_parsed TO `{sp}`",
-]:
-    spark.sql(stmt)
-print(f"Rechte für Service Principal {sp} gesetzt.")
+print(f"User Authorization (Scopes): {getattr(app, 'effective_user_api_scopes', None) or app.user_api_scopes}")
+
+# Der Service Principal der App braucht keine Leserechte auf die Tabelle mehr (Daten laufen über das Nutzer-Token).
+# Falls aus einer älteren Version noch vorhanden: wieder entziehen.
+try:
+    spark.sql(f"REVOKE SELECT ON TABLE {CATALOG}.{SCHEMA}.dokumente_parsed FROM `{app.service_principal_client_id}`")
+except Exception:
+    pass
 
 # COMMAND ----------
 
