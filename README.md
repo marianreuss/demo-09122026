@@ -45,22 +45,193 @@ Catalog und Schema lassen sich oben im Notebook über die Widgets ändern (Defau
 
 Nach dem Setup kann man jedes Notebook einzeln öffnen und Zelle für Zelle durchgehen. Alle Notebooks lassen sich erneut ausführen.
 
-## Die App abfragen
+## Die Web-App: Dokumente-REST-API
 
-| Route | Ergebnis |
+Eine kleine REST-API in Python/[FastAPI](https://fastapi.tiangolo.com/) (`app/app.py`, ~100 Zeilen), die als
+[Databricks App](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/) läuft. Sie liefert zu jedem Dokument
+das Ergebnis von `ai_parse_document` als JSON und auf Wunsch das Original-PDF.
+
+### So funktioniert sie
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        B["Browser<br/>(Databricks-Login)"]
+        C["curl / Programme<br/>(Bearer-Token)"]
+    end
+
+    subgraph WS["Databricks Workspace"]
+        P["Databricks Apps<br/>Authentifizierung"]
+        subgraph APP["App ki-data-hub-dokumente-api"]
+            F["FastAPI<br/>app/app.py"]
+        end
+        WH[("SQL Warehouse<br/>Serverless Starter")]
+        subgraph UC["Unity Catalog · workspace.versicherung"]
+            T[["Tabelle dokumente_parsed<br/>Metadaten + Parse-Ergebnis"]]
+            V[["Volume dokumente<br/>Original-PDFs"]]
+        end
+    end
+
+    subgraph SETUP["Setup (einmalig)"]
+        N2["02_dokumente_ai_search<br/>ai_parse_document"]
+        N3["03_app_deployen"]
+    end
+
+    B --> P
+    C --> P
+    P -->|"nur angemeldete Nutzer"| F
+    F -->|"SQL: Liste + JSON<br/>(Statement Execution API)"| WH
+    WH --> T
+    F -->|"PDF lesen<br/>(Files API)"| V
+    N2 -.->|"PDFs kopieren"| V
+    N2 -.->|"parsen"| T
+    N3 -.->|"anlegen + deployen,<br/>Rechte vergeben"| APP
+```
+
+- **Anmeldung:** Databricks Apps lässt nur angemeldete Nutzer des Workspace durch, im Browser per Login,
+  aus Programmen per Databricks-OAuth-Token. Die App selbst enthält keinen Login-Code.
+- **Zugriff auf Daten:** Die App arbeitet mit ihrem eigenen **Service Principal**. `03_app_deployen` gibt ihm genau zwei
+  App-Ressourcen (SQL Warehouse mit `CAN USE`, Volume `dokumente` mit `READ VOLUME`) und per `GRANT` Leserechte auf die Tabelle `dokumente_parsed`.
+  Über `app.yaml` kommen Warehouse-ID und Volume als Umgebungsvariablen herein; daraus leitet die App Catalog und Schema ab.
+- **Kein eigener Speicher:** Die App hält keine Daten vor, jede Anfrage liest den aktuellen Stand aus Unity Catalog.
+  Neue PDFs im Volume erscheinen nach einem erneuten Lauf von `02_dokumente_ai_search`.
+- **Adressierung:** `ordnungsbegriff` ist der Dokumenttyp als URL-tauglicher Slug (`Konzerngeschäftsbericht` → `konzerngeschaeftsbericht`),
+  `docid` der Dateiname ohne `.pdf`.
+
+Ablauf einer Anfrage:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant P as Databricks Apps
+    participant F as FastAPI (app.py)
+    participant W as SQL Warehouse
+    participant V as Volume dokumente
+
+    C->>P: GET /api/{ordnungsbegriff}/{docid}<br/>Authorization: Bearer TOKEN
+    P->>P: Token prüfen
+    P->>F: Anfrage weiterleiten
+    F->>W: SELECT dokument_name, dokument_typ, ... FROM dokumente_parsed
+    W-->>F: Dokumentliste
+    F->>F: ordnungsbegriff + docid suchen (sonst 404)
+    alt JSON
+        F->>W: SELECT to_json(parsed) ... WHERE dokument_name = :name
+        W-->>F: Parse-Ergebnis
+        F-->>C: 200 application/json
+    else /document_rendered
+        F->>V: Datei herunterladen (Files API)
+        V-->>F: PDF-Bytes
+        F-->>C: 200 application/pdf
+    end
+```
+
+### Routen
+
+Alle Routen sind `GET`, liegen unter `/api` und brauchen eine Anmeldung (siehe unten).
+
+| Route | Antwort |
 |---|---|
-| `GET /api/` | Liste der Dokumente mit Links |
-| `GET /api/<ordnungsbegriff>/<docid>` | Dokument als JSON (Metadaten + Parse-Ergebnis) |
-| `GET /api/<ordnungsbegriff>/<docid>/document_rendered` | Original-PDF |
-| `GET /api/docs` | Swagger UI |
+| `/` | Weiterleitung auf `/api/docs` |
+| `/api/` | Liste aller Dokumente mit Links |
+| `/api/{ordnungsbegriff}/{docid}` | Ein Dokument: Metadaten und Parse-Ergebnis als JSON |
+| `/api/{ordnungsbegriff}/{docid}/document_rendered` | Das Original-PDF |
+| `/api/docs` | Swagger UI zum Ausprobieren |
+| `/api/openapi.json` | OpenAPI-Spezifikation |
 
-Beispiele: `/api/kfz-verbraucherinformation/verbraucherinformation-rvd` und
-`/api/konzerngeschaeftsbericht/2014_konzern/document_rendered`.
+Die beiden Beispiel-Dokumente:
 
-**Im Browser:** App-URL öffnen (leitet auf die Swagger UI weiter), dort lässt sich jede Route direkt ausprobieren.
+| `ordnungsbegriff` | `docid` | Datei |
+|---|---|---|
+| `kfz-verbraucherinformation` | `verbraucherinformation-rvd` | `verbraucherinformation-rvd.pdf` (10 Seiten) |
+| `konzerngeschaeftsbericht` | `2014_konzern` | `2014_konzern.pdf` (5 Seiten) |
 
-**Per curl / aus anderen Programmen:** Die App nimmt Databricks-OAuth-Tokens als Bearer-Token an (nur auf Pfaden unter `/api/`).
-Mit der [Databricks CLI](https://docs.databricks.com/aws/en/dev-tools/cli/install):
+#### `GET /api/` – Dokumentliste
+
+Liefert alle Dokumente aus `dokumente_parsed`, sortiert nach Dateiname.
+
+```json
+{
+  "dokumente": [
+    {
+      "ordnungsbegriff": "kfz-verbraucherinformation",
+      "docid": "verbraucherinformation-rvd",
+      "dokument_name": "verbraucherinformation-rvd.pdf",
+      "dokument_typ": "Kfz-Verbraucherinformation",
+      "volume_path": "/Volumes/workspace/versicherung/dokumente/verbraucherinformation-rvd.pdf",
+      "parsed_at": "2026-12-11 14:41:34.89249",
+      "links": {
+        "json": "/api/kfz-verbraucherinformation/verbraucherinformation-rvd",
+        "pdf": "/api/kfz-verbraucherinformation/verbraucherinformation-rvd/document_rendered"
+      }
+    }
+  ]
+}
+```
+
+#### `GET /api/{ordnungsbegriff}/{docid}` – Dokument als JSON
+
+| Parameter | Bedeutung | Beispiel |
+|---|---|---|
+| `ordnungsbegriff` | Dokumenttyp als Slug | `kfz-verbraucherinformation` |
+| `docid` | Dateiname ohne `.pdf` | `verbraucherinformation-rvd` |
+
+Antwort: dieselben Felder wie in der Liste plus `parsed`, die unveränderte Ausgabe von
+[`ai_parse_document`](https://docs.databricks.com/aws/en/sql/language-manual/functions/ai_parse_document) (Schema-Version 2.0):
+
+```json
+{
+  "ordnungsbegriff": "kfz-verbraucherinformation",
+  "docid": "verbraucherinformation-rvd",
+  "dokument_name": "verbraucherinformation-rvd.pdf",
+  "dokument_typ": "Kfz-Verbraucherinformation",
+  "volume_path": "/Volumes/workspace/versicherung/dokumente/verbraucherinformation-rvd.pdf",
+  "parsed_at": "2026-12-11 14:41:34.89249",
+  "links": { "json": "...", "pdf": "..." },
+  "parsed": {
+    "document": {
+      "pages": [ { "id": 0, "image_uri": null } ],
+      "elements": [
+        {
+          "id": 1,
+          "type": "text",
+          "content": "Genossenschaftliche FinanzGruppe\nVolksbanken Raiffeisenbanken",
+          "bbox": [ { "coord": [1446, 137, 1845, 199], "page_id": 0 } ],
+          "confidence": 0.9764,
+          "description": null
+        }
+      ]
+    },
+    "error_status": null,
+    "metadata": { "id": "7d86e50a-…", "version": "2.0" }
+  }
+}
+```
+
+In `parsed.document.elements` steht pro erkanntem Block der `type` (`text`, `title`, `section_header`, `table` als HTML,
+`figure`, `page_header`, `page_footer`, …), der Inhalt, die Position auf der Seite (`bbox`) und ein `confidence`-Wert.
+
+#### `GET /api/{ordnungsbegriff}/{docid}/document_rendered` – Original-PDF
+
+Gleiche Parameter wie oben. Antwort: die PDF-Datei aus dem Volume, `Content-Type: application/pdf`,
+`Content-Disposition: inline` (im Browser wird sie direkt angezeigt).
+
+#### Statuscodes
+
+| Code | Wann |
+|---|---|
+| `200` | Erfolg |
+| `401` | Kein, ungültiges oder abgelaufenes Token (im Browser leitet Databricks stattdessen auf den Login um) |
+| `404` | Kombination aus `ordnungsbegriff` und `docid` gibt es nicht, z. B. `{"detail": "Kein Dokument 'bar' unter Ordnungsbegriff 'foo'"}` |
+| `502` | SQL-Abfrage fehlgeschlagen (z. B. Tabelle fehlt, Warehouse nicht erreichbar) |
+
+### Anmeldung und Aufruf
+
+**Im Browser:** App-URL öffnen (Link am Ende von `00_setup`, oder **Compute** → **Apps**). Sie leitet auf die Swagger UI weiter,
+dort lässt sich jede Route mit **Try it out** ausprobieren.
+
+**Per curl / aus Programmen:** Die App nimmt Databricks-OAuth-Tokens als Bearer-Token an, und zwar nur auf Pfaden unter `/api/`
+(andere Pfade leiten auf den Browser-Login um). Mit der [Databricks CLI](https://docs.databricks.com/aws/en/dev-tools/cli/install):
 
 ```bash
 databricks auth login --host https://<euer-workspace>.cloud.databricks.com --profile FREE
@@ -71,6 +242,9 @@ curl -H "Authorization: Bearer $TOKEN" "$APP/api/"
 curl -H "Authorization: Bearer $TOKEN" "$APP/api/kfz-verbraucherinformation/verbraucherinformation-rvd" | jq '.parsed.document.elements[0:3]'
 curl -H "Authorization: Bearer $TOKEN" -o vi.pdf "$APP/api/kfz-verbraucherinformation/verbraucherinformation-rvd/document_rendered"
 ```
+
+Für Maschine-zu-Maschine-Aufrufe geht statt des Nutzer-Tokens auch ein Token eines Service Principals
+([OAuth M2M](https://docs.databricks.com/aws/en/dev-tools/auth/oauth-m2m)); der Service Principal braucht dann `CAN USE` auf der App.
 
 ## Hinweise zur Free Edition
 
