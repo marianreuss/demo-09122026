@@ -1,0 +1,7 @@
+command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+env:
+  # App-Ressourcen, die 03_app_deployen anlegt
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: sql-warehouse
+  - name: DOKUMENTE_VOLUME
+    valueFrom: dokumente-volume
