@@ -13,8 +13,8 @@ Nutzers im Header X-Forwarded-Access-Token durch; jede SQL-Abfrage und jeder Dat
 Token, also mit den Unity-Catalog-Rechten des Nutzers (inkl. Row Filter und Column Masks). Die App braucht dafür
 die Scopes "sql" und "files" (setzt 03_app_deployen).
 
-Daten: <catalog>.<schema>.dokumente_parsed (über das SQL Warehouse) und das Volume <catalog>.<schema>.dokumente.
-Warehouse und Volume kommen als App-Ressourcen herein (app.yaml) und legen nur fest, *welche* Objekte die App nutzt.
+Daten: <catalog>.<schema>.dokumente_parsed (über das SQL Warehouse); die PDF-Pfade im Volume stehen in der Tabelle.
+Der Service Principal der App hat keine Datenrechte, nur CAN USE auf dem Warehouse (App-Ressource).
 """
 import json
 import os
@@ -30,14 +30,24 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import RedirectResponse, Response
 
 WAREHOUSE_ID = os.environ["DATABRICKS_WAREHOUSE_ID"]
-# Die Volume-Ressource kommt als Pfad (/Volumes/<catalog>/<schema>/dokumente) oder als Name (<catalog>.<schema>.dokumente)
-_vol = os.environ["DOKUMENTE_VOLUME"]
-CATALOG, SCHEMA = (_vol.strip("/").split("/")[1:3] if _vol.startswith("/") else _vol.split(".")[:2])
-TABLE = f"{CATALOG}.{SCHEMA}.dokumente_parsed"
+TABLE = os.environ["PARSED_TABLE"]  # z. B. workspace.versicherung.dokumente_parsed, setzt 03_app_deployen in app.yaml
 HOST = Config().host  # Workspace-URL, von Databricks Apps gesetzt
 
-app = FastAPI(title="KI Data Hub · Dokumente-API", version="1.1", docs_url="/api/docs", openapi_url="/api/openapi.json")
+app = FastAPI(title="KI Data Hub · Dokumente-API", version="1.1", docs_url="/api/docs", openapi_url="/api/openapi.json",
+              redirect_slashes=False)
 api = APIRouter(prefix="/api")
+
+
+@app.middleware("http")
+async def slash_egal(request, call_next):
+    """Pfade mit und ohne abschließenden / akzeptieren. Kein Redirect: hinter dem Apps-Proxy würde FastAPI
+    auf https://localhost:8000/... umleiten."""
+    path = request.scope["path"]
+    if path == "/api":
+        request.scope["path"] = "/api/"
+    elif path.endswith("/") and path not in ("/", "/api/"):
+        request.scope["path"] = path.rstrip("/")
+    return await call_next(request)
 
 
 def user_client(x_forwarded_access_token: str | None = Header(default=None, include_in_schema=False)) -> WorkspaceClient:

@@ -1,7 +1,8 @@
 command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
 env:
-  # App-Ressourcen, die 03_app_deployen anlegt
+  # App-Ressource (nur CAN USE, keine Datenrechte), legt 03_app_deployen an
   - name: DATABRICKS_WAREHOUSE_ID
     valueFrom: sql-warehouse
-  - name: DOKUMENTE_VOLUME
-    valueFrom: dokumente-volume
+  # Tabelle mit den geparsten Dokumenten; 03_app_deployen setzt Catalog und Schema aus den Widgets ein
+  - name: PARSED_TABLE
+    value: workspace.versicherung.dokumente_parsed

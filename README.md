@@ -97,8 +97,10 @@ flowchart LR
   Unity-Catalog-Rechte, Row Filter und Column Masks greifen, und im Query History / Audit Log steht der Nutzer, nicht die App.
   Das Token ist auf die Scopes `sql` und `files` beschränkt, die `03_app_deployen` für die App setzt.
   Beim ersten Öffnen im Browser fragt Databricks einmalig nach der Zustimmung.
-- **Ressourcen:** Warehouse-ID und Volume kommen über `app.yaml` als Umgebungsvariablen herein; daraus leitet die App Catalog und Schema ab.
-  Der Service Principal der App liest selbst keine Daten.
+- **Keine Datenrechte für die App:** Der Service Principal der App hat nur `CAN USE` auf dem SQL Warehouse (App-Ressource),
+  aber keinerlei Rechte auf Tabelle oder Volume. Ohne Nutzer-Token kommt die App also an keine Daten.
+  Welche Tabelle sie liest, steht in `app.yaml` (`PARSED_TABLE`, setzt `03_app_deployen` aus den Widgets ein);
+  die PDF-Pfade im Volume stehen in der Tabelle.
 - **Kein eigener Speicher:** Die App hält keine Daten vor, jede Anfrage liest den aktuellen Stand aus Unity Catalog.
   Neue PDFs im Volume erscheinen nach einem erneuten Lauf von `02_dokumente_ai_search`.
 - **Adressierung:** `ordnungsbegriff` ist der Dokumenttyp als URL-tauglicher Slug (`Konzerngeschäftsbericht` → `konzerngeschaeftsbericht`),
